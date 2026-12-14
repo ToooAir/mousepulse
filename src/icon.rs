@@ -21,14 +21,17 @@ pub fn battery(
     outline: u32,
     fill: u32,
 ) -> Vec<u32> {
+    if size == 0 {
+        return Vec::new();
+    }
     let k = size as f32 / 16.0;
     let px = |v: f32| ((v * k).round() as usize).min(size);
     let t = px(1.0).max(1); // stroke width
     let mut img = vec![0u32; size * size];
 
     let mut rect = |x0: usize, y0: usize, x1: usize, y1: usize, rgb: u32| {
-        for y in y0..y1 {
-            for x in x0..x1 {
+        for y in y0..y1.min(size) {
+            for x in x0..x1.min(size) {
                 img[y * size + x] = 0xFF00_0000 | rgb;
             }
         }
@@ -36,19 +39,26 @@ pub fn battery(
 
     // Body outline, then the terminal nub on the right.
     let (x0, y0, x1, y1) = (px(1.0), px(3.5), px(14.0), px(12.5));
-    rect(x0, y0, x1, y0 + t, outline);
-    rect(x0, y1 - t, x1, y1, outline);
-    rect(x0, y0, x0 + t, y1, outline);
-    rect(x1 - t, y0, x1, y1, outline);
+    rect(x0, y0, x1, (y0 + t).min(size), outline);
+    rect(x0, y1.saturating_sub(t), x1, y1, outline);
+    rect(x0, y0, (x0 + t).min(size), y1, outline);
+    rect(x1.saturating_sub(t), y0, x1, y1, outline);
     rect(x1, px(6.0), px(15.5), px(10.0), outline);
 
     // Fill bar inside a one-stroke transparent gap; any non-zero level shows at least 1px.
     // While charging the bolt carries the level color instead, which reads cleaner at 16px.
     if let (Some(level), false) = (level, charging) {
-        let (fx0, fy0, fx1, fy1) = (x0 + 2 * t, y0 + 2 * t, x1 - 2 * t, y1 - 2 * t);
-        let w = ((fx1 - fx0) as f32 * level.min(100) as f32 / 100.0).round() as usize;
-        let w = if level > 0 { w.max(1) } else { 0 };
-        rect(fx0, fy0, fx0 + w, fy1, fill);
+        let (fx0, fy0, fx1, fy1) = (
+            x0 + 2 * t,
+            y0 + 2 * t,
+            x1.saturating_sub(2 * t),
+            y1.saturating_sub(2 * t),
+        );
+        if fx0 < fx1 && fy0 < fy1 {
+            let w = ((fx1 - fx0) as f32 * level.min(100) as f32 / 100.0).round() as usize;
+            let w = if level > 0 { w.max(1) } else { 0 };
+            rect(fx0, fy0, (fx0 + w).min(fx1), fy1, fill);
+        }
     }
 
     if charging {
@@ -165,6 +175,16 @@ mod tests {
                 "size {size}: bar {bar}, bolt {bolt}"
             );
             assert!(count(&battery(size, Some(0), true, WHITE, GREEN), GREEN) > 0);
+        }
+    }
+
+    #[test]
+    fn tiny_sizes_do_not_panic() {
+        for size in [0, 1, 2, 4, 8] {
+            let img = battery(size, Some(50), false, WHITE, GREEN);
+            assert_eq!(img.len(), size * size);
+            let chg = battery(size, Some(50), true, WHITE, GREEN);
+            assert_eq!(chg.len(), size * size);
         }
     }
 }

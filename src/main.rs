@@ -3,7 +3,15 @@
 #![windows_subsystem = "windows"]
 
 use mousepulse::{i18n::Strings, *};
-use std::{cell::RefCell, mem, ptr, sync::OnceLock};
+use std::{
+    cell::RefCell,
+    mem, ptr,
+    sync::{
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        mpsc, Arc, OnceLock,
+    },
+    thread,
+};
 use windows_sys::Win32::{
     Foundation::*,
     Globalization::GetUserDefaultUILanguage,
@@ -18,12 +26,14 @@ use windows_sys::Win32::{
 };
 
 const WM_TRAY: u32 = WM_APP + 1;
+const WM_WORKER: u32 = WM_APP + 2;
 const POLL_MS: u32 = 60_000;
 const TIMER_POLL: usize = 1;
-/// One-shot refresh after USB devices settle (cable or receiver plugged/unplugged).
+/// One-shot refresh after USB devices settle (cable/receiver plug or system wake).
 const TIMER_DEVICE: usize = 2;
 const DEVICE_SETTLE_MS: u32 = 1_000;
 const DBT_DEVNODES_CHANGED: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 const ID_COMPETITIVE: usize = 1;
 const ID_STANDARD: usize = 2;
 const ID_REFRESH: usize = 3;
@@ -36,14 +46,129 @@ const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "MousePulse";
 const APP_NAME: &str = "MousePulse";
 
+enum Job {
+    Refresh,
+    SwitchMode(bool),
+    ToggleMotionSync,
+    SetRate(u8),
+    CopyDeviceInfo,
+}
+
+enum Reply {
+    Status(Result<Status, Error>),
+    ActionDone {
+        error: Option<Error>,
+        status: Result<Status, Error>,
+    },
+    DeviceInfo(String),
+}
+
+/// Wrapper for posting messages back to the UI window from the background worker.
+#[derive(Clone, Copy)]
+struct SendHwnd(isize);
+
+impl SendHwnd {
+    fn post_worker(self) {
+        unsafe {
+            PostMessageW(self.0 as HWND, WM_WORKER, 0, 0);
+        }
+    }
+}
+
+struct Worker {
+    tx: mpsc::Sender<Job>,
+    rx: mpsc::Receiver<Reply>,
+    refresh_pending: Arc<AtomicBool>,
+}
+
+impl Worker {
+    fn spawn(hwnd: HWND) -> Self {
+        let (job_tx, job_rx) = mpsc::channel::<Job>();
+        let (reply_tx, reply_rx) = mpsc::channel::<Reply>();
+        let refresh_pending = Arc::new(AtomicBool::new(false));
+        let pending_worker = Arc::clone(&refresh_pending);
+        let target = SendHwnd(hwnd as isize);
+
+        thread::spawn(move || {
+            for job in job_rx {
+                let reply = match job {
+                    Job::Refresh => {
+                        // Clear before I/O so a USB event arriving mid-refresh schedules one follow-up.
+                        pending_worker.store(false, Ordering::Release);
+                        Reply::Status(Device::open().and_then(|d| read_status(&d)))
+                    }
+                    Job::SwitchMode(standard) => run_action(|d| {
+                        let rate = if standard {
+                            RATE_1000
+                        } else {
+                            competitive_rate(d.is_wireless())
+                        };
+                        switch_mode(d, standard, rate)
+                    }),
+                    Job::ToggleMotionSync => run_action(toggle_motion_sync),
+                    Job::SetRate(rate) => run_action(|d| set_rate(d, rate)),
+                    Job::CopyDeviceInfo => Reply::DeviceInfo(format!(
+                        "MousePulse {}\n\n{}\n{}",
+                        env!("CARGO_PKG_VERSION"),
+                        list_report(),
+                        probe_report()
+                    )),
+                };
+                if reply_tx.send(reply).is_err() {
+                    break;
+                }
+                target.post_worker();
+            }
+        });
+
+        Self {
+            tx: job_tx,
+            rx: reply_rx,
+            refresh_pending,
+        }
+    }
+
+    fn send(&self, job: Job) {
+        if matches!(job, Job::Refresh) && self.refresh_pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _ = self.tx.send(job);
+    }
+}
+
+/// Run a write command and read back fresh status on the same HID handle when possible.
+fn run_action(f: impl FnOnce(&Device) -> Result<(), Error>) -> Reply {
+    match Device::open() {
+        Ok(d) => {
+            let error = f(&d).err();
+            let status = read_status(&d);
+            Reply::ActionDone { error, status }
+        }
+        Err(e) => Reply::ActionDone {
+            error: Some(e.clone()),
+            status: Err(e),
+        },
+    }
+}
+
 struct App {
     status: Result<Status, Error>,
     icon: HICON,
+    light_theme: bool,
     low_alerted: bool,
+    worker: Option<Worker>,
 }
 
 thread_local! {
-    static APP: RefCell<App> = const { RefCell::new(App { status: Err(Error::NotFound), icon: ptr::null_mut(), low_alerted: false }) };
+    static APP: RefCell<App> = const {
+        RefCell::new(App {
+            status: Err(Error::NotFound),
+            icon: ptr::null_mut(),
+            light_theme: false,
+            low_alerted: false,
+            worker: None,
+        })
+    };
 }
 
 /// UI strings for the Windows display language, chosen once at startup.
@@ -56,7 +181,8 @@ fn t() -> &'static Strings {
             .strings()
     })
 }
-static mut TASKBAR_CREATED: u32 = 0;
+
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -133,6 +259,10 @@ fn taskbar_is_light() -> bool {
 
 /// Wrap straight-alpha ARGB pixels from `icon::battery` in an HICON.
 unsafe fn make_icon(size: i32, pixels: &[u32]) -> HICON {
+    let expected = usize::try_from(size).ok().and_then(|s| s.checked_mul(s));
+    if size <= 0 || expected != Some(pixels.len()) {
+        return ptr::null_mut();
+    }
     let mut bmi: BITMAPINFO = mem::zeroed();
     bmi.bmiHeader.biSize = mem::size_of::<BITMAPINFOHEADER>() as u32;
     bmi.bmiHeader.biWidth = size;
@@ -148,9 +278,19 @@ unsafe fn make_icon(size: i32, pixels: &[u32]) -> HICON {
         ptr::null_mut(),
         0,
     );
+    if color.is_null() || bits.is_null() {
+        if !color.is_null() {
+            DeleteObject(color);
+        }
+        return ptr::null_mut();
+    }
     ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u32, pixels.len());
 
     let mask = CreateBitmap(size, size, 1, 1, ptr::null()); // unused with 32bpp alpha
+    if mask.is_null() {
+        DeleteObject(color);
+        return ptr::null_mut();
+    }
     let ii = ICONINFO {
         fIcon: 1,
         xHotspot: 0,
@@ -166,23 +306,25 @@ unsafe fn make_icon(size: i32, pixels: &[u32]) -> HICON {
 
 unsafe fn notify(hwnd: HWND, action: u32) {
     let size = GetSystemMetrics(SM_CXSMICON);
-    let outline = if taskbar_is_light() {
-        0x202020
-    } else {
-        0xFFFFFF
-    };
-    let (tip, pixels) = APP.with_borrow(|app| {
-        let pixels = match &app.status {
-            // Same thresholds/colors as vcc: <20 red, 20-49 orange, else green.
-            Ok(s) => {
-                let fill = match s.battery {
-                    0..=19 => 0xFF3B30,
-                    20..=49 => 0xFFA500,
-                    _ => 0x09BB3B,
-                };
-                icon::battery(size as usize, Some(s.battery), s.charging, outline, fill)
+    let light = taskbar_is_light();
+    let outline = if light { 0x202020 } else { 0xFFFFFF };
+    let (tip, pixels) = APP.with_borrow_mut(|app| {
+        app.light_theme = light;
+        let pixels = if size > 0 {
+            match &app.status {
+                // Same thresholds/colors as vcc: <20 red, 20-49 orange, else green.
+                Ok(s) => {
+                    let fill = match s.battery {
+                        0..=19 => 0xFF3B30,
+                        20..=49 => 0xFFA500,
+                        _ => 0x09BB3B,
+                    };
+                    icon::battery(size as usize, Some(s.battery), s.charging, outline, fill)
+                }
+                Err(_) => icon::battery(size as usize, None, false, 0x888888, 0),
             }
-            Err(_) => icon::battery(size as usize, None, false, 0x888888, 0),
+        } else {
+            Vec::new()
         };
         (tooltip(&app.status), pixels)
     });
@@ -192,21 +334,36 @@ unsafe fn notify(hwnd: HWND, action: u32) {
     nid.cbSize = mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
     nid.uID = 1;
-    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uFlags = NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
-    nid.hIcon = icon;
+    if !icon.is_null() {
+        nid.uFlags |= NIF_ICON;
+        nid.hIcon = icon;
+    }
     copy_wide(&mut nid.szTip, &tip);
     Shell_NotifyIconW(action, &nid);
 
-    let old = APP.with_borrow_mut(|app| mem::replace(&mut app.icon, icon));
-    if !old.is_null() {
-        DestroyIcon(old);
+    if !icon.is_null() {
+        let old = APP.with_borrow_mut(|app| mem::replace(&mut app.icon, icon));
+        if !old.is_null() {
+            DestroyIcon(old);
+        }
     }
 }
 
-// ponytail: HID calls run on the UI thread (~0.6s per refresh); move to a worker if the menu ever feels laggy.
-fn refresh(hwnd: HWND) {
-    let status = Device::open().and_then(|d| read_status(&d));
+fn submit_job(job: Job) {
+    APP.with_borrow(|app| {
+        if let Some(worker) = &app.worker {
+            worker.send(job);
+        }
+    });
+}
+
+fn pop_reply() -> Option<Reply> {
+    APP.with_borrow(|app| app.worker.as_ref().and_then(|w| w.rx.try_recv().ok()))
+}
+
+unsafe fn apply_status(hwnd: HWND, status: Result<Status, Error>) {
     let fire = APP.with_borrow_mut(|app| {
         app.status = status;
         let Ok(s) = &app.status else {
@@ -216,10 +373,45 @@ fn refresh(hwnd: HWND) {
         app.low_alerted = latched;
         fire
     });
-    unsafe {
-        notify(hwnd, NIM_MODIFY);
-        if fire {
-            show_low_battery(hwnd);
+    notify(hwnd, NIM_MODIFY);
+    if fire {
+        show_low_battery(hwnd);
+    }
+}
+
+unsafe fn drain_worker(hwnd: HWND) {
+    while let Some(reply) = pop_reply() {
+        match reply {
+            Reply::Status(status) => apply_status(hwnd, status),
+            Reply::ActionDone { error, status } => {
+                apply_status(hwnd, status);
+                if let Some(e) = error {
+                    MessageBoxW(
+                        hwnd,
+                        wide(&t().error(&e)).as_ptr(),
+                        wide(APP_NAME).as_ptr(),
+                        MB_ICONWARNING,
+                    );
+                }
+            }
+            Reply::DeviceInfo(text) => match write_clipboard(hwnd, &text) {
+                Ok(()) => {
+                    MessageBoxW(
+                        hwnd,
+                        wide(t().copy_info_done).as_ptr(),
+                        wide(APP_NAME).as_ptr(),
+                        MB_ICONINFORMATION,
+                    );
+                }
+                Err(e) => {
+                    MessageBoxW(
+                        hwnd,
+                        wide(&e).as_ptr(),
+                        wide(APP_NAME).as_ptr(),
+                        MB_ICONWARNING,
+                    );
+                }
+            },
         }
     }
 }
@@ -246,15 +438,24 @@ unsafe fn show_low_battery(hwnd: HWND) {
 }
 
 /// Quoted path of this exe, as stored in the Run key.
-fn run_command() -> String {
+fn run_command() -> Option<String> {
     let mut buf = [0u16; 1024];
     let n = unsafe { GetModuleFileNameW(ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) };
-    format!("\"{}\"", String::from_utf16_lossy(&buf[..n as usize]))
+    if n == 0 || n as usize >= buf.len() {
+        return None;
+    }
+    Some(format!(
+        "\"{}\"",
+        String::from_utf16_lossy(&buf[..n as usize])
+    ))
 }
 
 /// On only if the Run entry points at this exe, so a moved exe shows unchecked
 /// and re-enabling repairs the path.
 fn autostart_enabled() -> bool {
+    let Some(expected) = run_command() else {
+        return false;
+    };
     let mut buf = [0u16; 1024];
     let mut size = mem::size_of_val(&buf) as u32;
     let err = unsafe {
@@ -268,8 +469,11 @@ fn autostart_enabled() -> bool {
             &mut size,
         )
     };
+    if err != ERROR_SUCCESS {
+        return false;
+    }
     let len = (size as usize / 2).saturating_sub(1); // bytes incl. NUL -> chars
-    err == ERROR_SUCCESS && String::from_utf16_lossy(&buf[..len]) == run_command()
+    String::from_utf16_lossy(&buf[..len]) == expected
 }
 
 /// HKCU Run entry: per-user, no admin rights needed.
@@ -277,7 +481,10 @@ fn set_autostart(on: bool) -> Result<(), String> {
     let (key, name) = (wide(RUN_KEY), wide(RUN_VALUE));
     let err = unsafe {
         if on {
-            let data = wide(&run_command());
+            let Some(cmd) = run_command() else {
+                return Err(t().err_internal.replace("{detail}", "GetModuleFileNameW"));
+            };
+            let data = wide(&cmd);
             RegSetKeyValueW(
                 HKEY_CURRENT_USER,
                 key.as_ptr(),
@@ -307,36 +514,9 @@ fn competitive_rate(wireless: bool) -> u8 {
     }
 }
 
-/// Competitive => competitive_rate, Standard => 1000Hz, keeping the current Motion Sync setting.
-fn switch_mode(standard: bool) -> Result<(), Error> {
-    let d = Device::open()?;
-    let s = read_status(&d)?;
-    if standard {
-        // Lower first: 2K/4K is out of range in standard mode on pre-3954 mice.
-        set_rate(&d, RATE_1000)?;
-        set_mode(&d, true, s.motion_sync)
-    } else {
-        set_mode(&d, false, s.motion_sync)?;
-        set_rate(&d, competitive_rate(d.is_wireless()))
-    }
-}
-
-/// Flip Motion Sync, keeping the current mode and report rate (allowed in every mode).
-fn toggle_motion_sync() -> Result<(), Error> {
-    let d = Device::open()?;
-    let s = read_status(&d)?;
-    set_mode(&d, s.standard, !s.motion_sync)
-}
-
-/// Version plus the CLI `list` and `probe` output, for "new mouse" issues.
-fn copy_device_info(hwnd: HWND) -> Result<(), String> {
+/// Copy UTF-16 text to the Windows clipboard (must run on the UI thread).
+fn write_clipboard(hwnd: HWND, text: &str) -> Result<(), String> {
     const CF_UNICODETEXT: u32 = 13;
-    let text = format!(
-        "MousePulse {}\n\n{}\n{}",
-        env!("CARGO_PKG_VERSION"),
-        list_report(),
-        probe_report()
-    );
     let text = wide(&text.replace('\n', "\r\n"));
     unsafe {
         if OpenClipboard(hwnd) == 0 {
@@ -445,61 +625,71 @@ unsafe fn show_menu(hwnd: HWND) {
     DestroyMenu(menu); // also destroys the submenu
     PostMessageW(hwnd, WM_NULL, 0, 0);
 
-    let result = match cmd as usize {
-        0 => return,
+    match cmd as usize {
+        0 => {}
         ID_EXIT => {
             DestroyWindow(hwnd);
-            return;
         }
-        ID_REFRESH => Ok(()),
-        ID_COPY_INFO => copy_device_info(hwnd).map(|()| {
-            MessageBoxW(
-                hwnd,
-                wide(t.copy_info_done).as_ptr(),
-                wide(APP_NAME).as_ptr(),
-                MB_ICONINFORMATION,
-            );
-        }),
-        ID_AUTOSTART => set_autostart(!autostart_enabled()),
-        ID_COMPETITIVE => switch_mode(false).map_err(|e| t.error(&e)),
-        ID_STANDARD => switch_mode(true).map_err(|e| t.error(&e)),
-        ID_MOTION_SYNC => toggle_motion_sync().map_err(|e| t.error(&e)),
-        id => Device::open()
-            .and_then(|d| set_rate(&d, (id - ID_RATE_BASE) as u8))
-            .map_err(|e| t.error(&e)),
-    };
-    if let Err(e) = result {
-        MessageBoxW(
-            hwnd,
-            wide(&e).as_ptr(),
-            wide(APP_NAME).as_ptr(),
-            MB_ICONWARNING,
-        );
+        ID_REFRESH => submit_job(Job::Refresh),
+        ID_COPY_INFO => submit_job(Job::CopyDeviceInfo),
+        ID_AUTOSTART => {
+            if let Err(e) = set_autostart(!autostart_enabled()) {
+                MessageBoxW(
+                    hwnd,
+                    wide(&e).as_ptr(),
+                    wide(APP_NAME).as_ptr(),
+                    MB_ICONWARNING,
+                );
+            }
+        }
+        ID_COMPETITIVE => submit_job(Job::SwitchMode(false)),
+        ID_STANDARD => submit_job(Job::SwitchMode(true)),
+        ID_MOTION_SYNC => submit_job(Job::ToggleMotionSync),
+        id if (ID_RATE_BASE + 1..=ID_RATE_BASE + RATE_8000 as usize).contains(&id) => {
+            submit_job(Job::SetRate((id - ID_RATE_BASE) as u8));
+        }
+        _ => {}
     }
-    refresh(hwnd);
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_TRAY => match lp as u32 {
             WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(hwnd),
-            WM_LBUTTONUP => refresh(hwnd),
+            WM_LBUTTONUP => submit_job(Job::Refresh),
             _ => {}
         },
+        WM_WORKER => drain_worker(hwnd),
         WM_TIMER => {
             if wp == TIMER_DEVICE {
                 KillTimer(hwnd, TIMER_DEVICE);
             }
-            refresh(hwnd);
+            submit_job(Job::Refresh);
         }
-        // Broadcast to top-level windows on any device change. Re-arming the timer
-        // debounces the burst of events a single plug produces.
+        // Broadcast to top-level windows on any device change or system resume. Re-arming
+        // the timer debounces the burst of events a single plug or wake produces.
         WM_DEVICECHANGE if wp == DBT_DEVNODES_CHANGED => {
             SetTimer(hwnd, TIMER_DEVICE, DEVICE_SETTLE_MS, None);
         }
-        // Light/dark theme switch: redraw the outline color without re-reading the mouse.
-        WM_SETTINGCHANGE => notify(hwnd, NIM_MODIFY),
+        WM_POWERBROADCAST if wp == PBT_APMRESUMEAUTOMATIC => {
+            SetTimer(hwnd, TIMER_DEVICE, DEVICE_SETTLE_MS, None);
+        }
+        // Light/dark theme switch: redraw the outline color only if the theme actually changed.
+        WM_SETTINGCHANGE => {
+            let light = taskbar_is_light();
+            let changed = APP.with_borrow(|app| app.light_theme != light);
+            if changed {
+                notify(hwnd, NIM_MODIFY);
+            }
+        }
         WM_DESTROY => {
+            let old = APP.with_borrow_mut(|app| {
+                app.worker = None;
+                mem::replace(&mut app.icon, ptr::null_mut())
+            });
+            if !old.is_null() {
+                DestroyIcon(old);
+            }
             let mut nid: NOTIFYICONDATAW = mem::zeroed();
             nid.cbSize = mem::size_of::<NOTIFYICONDATAW>() as u32;
             nid.hWnd = hwnd;
@@ -508,7 +698,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             PostQuitMessage(0);
         }
         // Explorer restarted: the tray icon is gone, add it again.
-        m if m == TASKBAR_CREATED && m != 0 => notify(hwnd, NIM_ADD),
+        m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => notify(hwnd, NIM_ADD),
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     0
@@ -528,7 +718,10 @@ fn main() {
             return;
         }
         SetProcessDPIAware(); // crisp icon at the real small-icon size
-        TASKBAR_CREATED = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+        TASKBAR_CREATED.store(
+            RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
+            Ordering::Relaxed,
+        );
 
         let class = wide(APP_NAME);
         let wc = WNDCLASSW {
@@ -553,9 +746,13 @@ fn main() {
             wc.hInstance,
             ptr::null(),
         );
+        if hwnd.is_null() {
+            return;
+        }
 
+        APP.with_borrow_mut(|app| app.worker = Some(Worker::spawn(hwnd)));
         notify(hwnd, NIM_ADD);
-        refresh(hwnd);
+        submit_job(Job::Refresh);
         SetTimer(hwnd, TIMER_POLL, POLL_MS, None);
         // Lets you check the notification without draining the battery to 10%.
         if std::env::args().any(|a| a == "--test-low-battery") {

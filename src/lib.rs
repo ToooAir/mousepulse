@@ -10,13 +10,16 @@ pub mod icon;
 pub use hid::*;
 
 pub const VID: u16 = 0x3057;
+#[cfg(windows)]
 const USAGE_PAGE: u16 = 0xFF05;
+#[cfg(windows)]
 const USAGE: u16 = 0x01;
 const REPORT_ID: u8 = 0x0E;
 const HEADER: u8 = 0xA5;
 pub const READ: u8 = 0x01;
 pub const WRITE: u8 = 0x02;
-const GENERIC_RW: u32 = 0x8000_0000 | 0x4000_0000;
+#[cfg(windows)]
+const MIN_FEATURE_LEN: u16 = 9;
 
 pub const CMD_FIRMWARE: u8 = 0x01;
 pub const CMD_REPORT_RATE: u8 = 0x07;
@@ -32,6 +35,7 @@ pub const RATE_4000: u8 = 4;
 pub const RATE_8000: u8 = 5;
 
 // Receiver PIDs; anything else is a mouse plugged in by cable (paramter.js DefWireless).
+#[cfg(windows)]
 const WIRELESS_PIDS: [u16; 4] = [0x1001, 0x1002, 0x2001, 0x2002];
 
 /// Protocol and device errors. `Display` is English for the CLI; the tray
@@ -176,12 +180,13 @@ mod hid {
                     &mut need,
                     ptr::null_mut(),
                 );
-                if need == 0 {
+                let header_size = mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
+                if (need as usize) < header_size {
                     continue;
                 }
                 let mut buf = vec![0u32; (need as usize).div_ceil(4)]; // u32 for alignment
                 let detail = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
-                (*detail).cbSize = mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+                (*detail).cbSize = header_size as u32;
                 if SetupDiGetDeviceInterfaceDetailW(
                     set,
                     &ifd,
@@ -194,12 +199,13 @@ mod hid {
                     continue;
                 }
                 let p = ptr::addr_of!((*detail).DevicePath) as *const u16;
-                let mut len = 0;
-                while *p.add(len) != 0 {
-                    len += 1;
-                }
-                if let Some(info) = query(std::slice::from_raw_parts(p, len + 1).to_vec()) {
-                    out.push(info);
+                let path_offset = (p as usize) - (buf.as_ptr() as usize);
+                let max_u16s = (buf.len() * 4).saturating_sub(path_offset) / 2;
+                let raw = std::slice::from_raw_parts(p, max_u16s);
+                if let Some(len) = raw.iter().position(|&c| c == 0) {
+                    if let Some(info) = query(raw[..=len].to_vec()) {
+                        out.push(info);
+                    }
                 }
             }
             SetupDiDestroyDeviceInfoList(set);
@@ -229,16 +235,18 @@ mod hid {
                 .into_iter()
                 .filter(|d| d.usage_page == USAGE_PAGE && d.usage == USAGE)
                 .map(|info| {
-                    if info.feature_len < 8 {
+                    if info.feature_len < MIN_FEATURE_LEN {
                         return Err(Error::BadReportLength {
                             pid: info.pid,
                             len: info.feature_len,
                         });
                     }
-                    let h = unsafe { open(&info.path, GENERIC_RW) }.ok_or_else(|| Error::Open {
-                        pid: info.pid,
-                        code: unsafe { GetLastError() },
-                    })?;
+                    let h = unsafe { open(&info.path, GENERIC_READ | GENERIC_WRITE) }.ok_or_else(
+                        || Error::Open {
+                            pid: info.pid,
+                            code: unsafe { GetLastError() },
+                        },
+                    )?;
                     Ok(Device {
                         h,
                         pid: info.pid,
@@ -281,15 +289,15 @@ mod hid {
                 .copy_from_slice(data);
 
             for attempt in 1..=5 {
-                self.log(format!("  TX {}", hex(&tx[..12])));
+                self.log(|| format!("  TX {}", hex(&tx[..tx.len().min(12)])));
                 let sent = unsafe {
                     HidD_SetFeature(self.h, tx.as_ptr() as *const c_void, tx.len() as u32)
                 } != 0;
                 if !sent {
-                    self.log(format!(
-                        "  SetFeature failed (GetLastError={}), try {attempt}/5",
-                        unsafe { GetLastError() }
-                    ));
+                    let err = unsafe { GetLastError() };
+                    self.log(|| {
+                        format!("  SetFeature failed (GetLastError={err}), try {attempt}/5")
+                    });
                 } else {
                     // Writes may need >100ms before the ACK is ready; poll the reply instead of resending.
                     for _ in 0..5 {
@@ -300,23 +308,24 @@ mod hid {
                             HidD_GetFeature(self.h, rx.as_mut_ptr() as *mut c_void, rx.len() as u32)
                         } != 0;
                         if !got {
-                            self.log(format!("  GetFeature failed (GetLastError={})", unsafe {
-                                GetLastError()
-                            }));
+                            let err = unsafe { GetLastError() };
+                            self.log(|| format!("  GetFeature failed (GetLastError={err})"));
                             break;
                         }
-                        self.log(format!("  RX {}", hex(&rx[..12])));
+                        self.log(|| format!("  RX {}", hex(&rx[..rx.len().min(12)])));
                         if rx[1] != 0 {
-                            if rx[2] != cmd {
-                                self.log(format!(
-                                    "  warning: reply cmd 0x{:02X} != sent 0x{cmd:02X}",
-                                    rx[2]
-                                ));
+                            if is_valid_reply(&rx, cmd) {
+                                return Ok(rx);
                             }
-                            return Ok(rx);
+                            self.log(|| {
+                                format!(
+                                    "  ignoring unexpected reply (hdr=0x{:02X} cmd=0x{:02X}, expected 0x{HEADER:02X}/0x{cmd:02X})",
+                                    rx[1], rx[2]
+                                )
+                            });
                         }
                     }
-                    self.log(format!("  no reply, resending ({attempt}/5)"));
+                    self.log(|| format!("  no reply, resending ({attempt}/5)"));
                 }
                 thread::sleep(Duration::from_millis(200));
             }
@@ -327,9 +336,9 @@ mod hid {
             self.transact(cmd, READ, len, &[])
         }
 
-        fn log(&self, s: String) {
+        fn log(&self, f: impl FnOnce() -> String) {
             if self.verbose {
-                println!("{s}");
+                println!("{}", f());
             }
         }
     }
@@ -424,6 +433,17 @@ mod hid {
             .collect()
     }
 
+    fn write_tracking(d: &Device, standard: bool, motion_sync: bool) -> Result<(), Error> {
+        if d.is_3954() {
+            // cls_device_handler.js: [mode, motionSync], mode 0 = standard, 1 = competitive.
+            let data = [u8::from(!standard), u8::from(motion_sync)];
+            d.transact(CMD_TRACKING, WRITE, 2, &data).map(|_| ())
+        } else {
+            let index = 1 + u8::from(standard) + 2 * u8::from(motion_sync);
+            d.transact(CMD_TRACKING, WRITE, 1, &[index]).map(|_| ())
+        }
+    }
+
     /// Set report rate index (1=500 .. 5=8000), refusing combos vcc disallows.
     pub fn set_rate(d: &Device, rate: u8) -> Result<(), Error> {
         let (standard, _) = decode_tracking(&d.read_tracking()?);
@@ -447,14 +467,37 @@ mod hid {
                 d.transact(CMD_REPORT_RATE, WRITE, 1, &[max])?;
             }
         }
-        if d.is_3954() {
-            // cls_device_handler.js: [mode, motionSync], mode 0 = standard, 1 = competitive.
-            let data = [u8::from(!standard), u8::from(motion_sync)];
-            d.transact(CMD_TRACKING, WRITE, 2, &data).map(|_| ())
-        } else {
-            let index = 1 + u8::from(standard) + 2 * u8::from(motion_sync);
-            d.transact(CMD_TRACKING, WRITE, 1, &[index]).map(|_| ())
+        write_tracking(d, standard, motion_sync)
+    }
+
+    /// Switch mode and target report rate in one sequence, keeping the current Motion Sync.
+    pub fn switch_mode(d: &Device, standard: bool, rate: u8) -> Result<(), Error> {
+        let wireless = d.is_wireless();
+        if standard && !wireless {
+            return Err(Error::StandardNeedsReceiver);
         }
+        let max = max_rate(d.is_3954(), wireless, standard);
+        if !(1..=max).contains(&rate) {
+            return Err(Error::RateTooHigh { max });
+        }
+        let (_, motion_sync) = decode_tracking(&d.read_tracking()?);
+        if standard {
+            // Lower first: 2K/4K is out of range in standard mode on pre-3954 mice.
+            d.transact(CMD_REPORT_RATE, WRITE, 1, &[rate])?;
+            write_tracking(d, true, motion_sync)
+        } else {
+            write_tracking(d, false, motion_sync)?;
+            d.transact(CMD_REPORT_RATE, WRITE, 1, &[rate]).map(|_| ())
+        }
+    }
+
+    /// Flip Motion Sync while keeping the current mode and report rate.
+    pub fn toggle_motion_sync(d: &Device) -> Result<(), Error> {
+        let (standard, motion_sync) = decode_tracking(&d.read_tracking()?);
+        if standard && !d.is_wireless() {
+            return Err(Error::StandardNeedsReceiver);
+        }
+        write_tracking(d, standard, !motion_sync)
     }
 }
 
@@ -476,12 +519,21 @@ pub fn rate_name(i: u8) -> &'static str {
     }
 }
 
+/// Reply must carry the 0xA5 protocol header and match the command we sent.
+pub fn is_valid_reply(rx: &[u8], cmd: u8) -> bool {
+    rx.len() >= 5 && rx[1] == HEADER && rx[2] == cmd
+}
+
 /// Tracking reply -> (standard, motion_sync).
 /// 1-byte format: index 1-4 (2/4 standard, 3/4 Motion Sync on);
 /// 3954 2-byte format: byte5 0 = standard / 1 = competitive, byte6 Motion Sync.
 pub fn decode_tracking(r: &[u8]) -> (bool, bool) {
+    if r.len() < 6 {
+        return (false, false);
+    }
     if r[4] == 2 {
-        (r[5] == 0, r[6] != 0)
+        let ms = r.get(6).copied().unwrap_or(0) != 0;
+        (r[5] == 0, ms)
     } else {
         (r[5] == 2 || r[5] == 4, r[5] >= 3)
     }
@@ -617,10 +669,49 @@ mod tests {
         assert_eq!(decode_tracking(&reply(1, 4, 0)), (true, true));
         assert_eq!(decode_tracking(&reply(2, 0, 1)), (true, true));
         assert_eq!(decode_tracking(&reply(2, 1, 0)), (false, false));
+        // Short/truncated slices must not panic.
+        assert_eq!(decode_tracking(&[]), (false, false));
+        assert_eq!(
+            decode_tracking(&[0x0E, 0xA5, CMD_TRACKING, READ, 2]),
+            (false, false)
+        );
+        assert_eq!(
+            decode_tracking(&[0x0E, 0xA5, CMD_TRACKING, READ, 2, 0]),
+            (true, false)
+        );
         assert_eq!(max_rate(false, true, true), RATE_1000);
         assert_eq!(max_rate(false, true, false), RATE_4000);
         assert_eq!(max_rate(true, true, true), RATE_4000);
         assert_eq!(max_rate(true, true, false), RATE_8000);
         assert_eq!(max_rate(true, false, false), RATE_1000);
+    }
+
+    #[test]
+    fn reply_validation() {
+        assert!(is_valid_reply(
+            &[REPORT_ID, HEADER, CMD_BATTERY, READ, 1, 10],
+            CMD_BATTERY
+        ));
+        assert!(is_valid_reply(
+            &[REPORT_ID, HEADER, CMD_TRACKING, 0x03, 1, 0],
+            CMD_TRACKING
+        ));
+        // Empty / not ready yet
+        assert!(!is_valid_reply(&[REPORT_ID, 0, 0, 0, 0], CMD_BATTERY));
+        // Wrong header byte
+        assert!(!is_valid_reply(
+            &[REPORT_ID, 0x5A, CMD_BATTERY, READ, 1],
+            CMD_BATTERY
+        ));
+        // Stale reply for a different command
+        assert!(!is_valid_reply(
+            &[REPORT_ID, HEADER, CMD_FIRMWARE, READ, 2],
+            CMD_BATTERY
+        ));
+        // Too short
+        assert!(!is_valid_reply(
+            &[REPORT_ID, HEADER, CMD_BATTERY],
+            CMD_BATTERY
+        ));
     }
 }

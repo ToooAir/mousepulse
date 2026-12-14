@@ -216,8 +216,6 @@ cargo fmt
 
 - Runtime estimates come from VAXEE's own tables, not from measuring your usage.
   Below 70% they are ranges, which reflects how coarse the battery reading is.
-- The tray app reads the mouse on the UI thread, so the menu can pause for about
-  half a second during a refresh.
 - User profiles (3954 receivers), DPI, debounce and button remapping are not
   exposed; use VAXEE Control Center for those.
 

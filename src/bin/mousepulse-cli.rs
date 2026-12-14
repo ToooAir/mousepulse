@@ -47,11 +47,16 @@ fn info(d: &Device) -> Result<(), String> {
         r[8]
     ));
     let r = d.read_tracking()?;
+    let raw_val = if r[4] == 2 {
+        format!("[{}, {}]", r[5], r[6])
+    } else {
+        format!("{}", r[5])
+    };
     lines.push(format!(
         "tracking      : {} (raw len={} val={})",
         tracking(&r),
         r[4],
-        r[5]
+        raw_val
     ));
     let r = d.read(CMD_REPORT_RATE, 1)?;
     lines.push(format!(
@@ -91,7 +96,11 @@ fn read_back(d: &Device) -> Result<(), String> {
 }
 
 fn parse_hex(s: &str) -> Result<u8, String> {
-    u8::from_str_radix(s.trim_start_matches("0x"), 16).map_err(|_| format!("bad hex byte: {s}"))
+    let hex = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    u8::from_str_radix(hex, 16).map_err(|_| format!("bad hex byte: {s}"))
 }
 
 /// Validate a 1..=max argument before touching the device.
