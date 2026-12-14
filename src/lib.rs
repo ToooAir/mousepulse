@@ -203,8 +203,11 @@ mod hid {
                 let max_u16s = (buf.len() * 4).saturating_sub(path_offset) / 2;
                 let raw = std::slice::from_raw_parts(p, max_u16s);
                 if let Some(len) = raw.iter().position(|&c| c == 0) {
-                    if let Some(info) = query(raw[..=len].to_vec()) {
-                        out.push(info);
+                    let path = &raw[..=len];
+                    if path_may_be_vid(path, VID) {
+                        if let Some(info) = query(path.to_vec()) {
+                            out.push(info);
+                        }
                     }
                 }
             }
@@ -227,6 +230,37 @@ mod hid {
         }
     }
 
+    fn open_info(info: HidInfo) -> Result<Device, Error> {
+        if info.feature_len < MIN_FEATURE_LEN {
+            return Err(Error::BadReportLength {
+                pid: info.pid,
+                len: info.feature_len,
+            });
+        }
+        let h = unsafe { open(&info.path, GENERIC_READ | GENERIC_WRITE) }.ok_or_else(|| {
+            Error::Open {
+                pid: info.pid,
+                code: unsafe { GetLastError() },
+            }
+        })?;
+        Ok(Device {
+            h,
+            pid: info.pid,
+            feature_len: info.feature_len as usize,
+            verbose: false,
+        })
+    }
+
+    fn vendor_collections() -> Vec<HidInfo> {
+        let mut list: Vec<HidInfo> = enumerate()
+            .into_iter()
+            .filter(|d| d.usage_page == USAGE_PAGE && d.usage == USAGE)
+            .collect();
+        // Prefer cabled mice: once plugged in by cable, the receiver drops its wireless link.
+        list.sort_by_key(|d| u8::from(WIRELESS_PIDS.contains(&d.pid)));
+        list
+    }
+
     impl Device {
         /// Open every VAXEE vendor collection. With the charging cable plugged in, both the
         /// receiver and the cabled mouse show up, in no guaranteed order.
@@ -234,36 +268,37 @@ mod hid {
             enumerate()
                 .into_iter()
                 .filter(|d| d.usage_page == USAGE_PAGE && d.usage == USAGE)
-                .map(|info| {
-                    if info.feature_len < MIN_FEATURE_LEN {
-                        return Err(Error::BadReportLength {
-                            pid: info.pid,
-                            len: info.feature_len,
-                        });
-                    }
-                    let h = unsafe { open(&info.path, GENERIC_READ | GENERIC_WRITE) }.ok_or_else(
-                        || Error::Open {
-                            pid: info.pid,
-                            code: unsafe { GetLastError() },
-                        },
-                    )?;
-                    Ok(Device {
-                        h,
-                        pid: info.pid,
-                        feature_len: info.feature_len as usize,
-                        verbose: false,
-                    })
-                })
+                .map(open_info)
                 .collect()
         }
 
         /// Prefer the cabled mouse: once the cable is plugged in the mouse talks over USB and
         /// the receiver loses its link (reads time out), verified with NP-01S + receiver 2001.
+        /// If multiple wireless receivers are plugged in, pick the first with an active link.
         pub fn open() -> Result<Device, Error> {
-            Device::open_all()
-                .into_iter()
-                .min_by_key(|d| d.as_ref().map_or(2, |d| u8::from(d.is_wireless())))
-                .unwrap_or(Err(Error::NotFound))
+            let candidates = vendor_collections();
+            let multi_wireless = candidates.len() > 1 && WIRELESS_PIDS.contains(&candidates[0].pid);
+            let mut fallback: Option<Device> = None;
+            let mut first_err = None;
+            for info in candidates {
+                match open_info(info) {
+                    Ok(d) if !multi_wireless => return Ok(d),
+                    Ok(d) => {
+                        if d.read(CMD_WIRELESS, 1).is_ok_and(|r| r[5] != 0) {
+                            return Ok(d);
+                        }
+                        if fallback.is_none() {
+                            fallback = Some(d);
+                        }
+                    }
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+            fallback.ok_or_else(|| first_err.unwrap_or(Error::NotFound))
         }
 
         pub fn is_wireless(&self) -> bool {
@@ -282,13 +317,25 @@ mod hid {
 
         /// Send one command and read the reply, mirroring runAPI(): 5 tries.
         pub fn transact(&self, cmd: u8, rw: u8, len: u8, data: &[u8]) -> Result<Vec<u8>, Error> {
+            self.transact_tries(cmd, rw, len, data, 5)
+        }
+
+        fn transact_tries(
+            &self,
+            cmd: u8,
+            rw: u8,
+            len: u8,
+            data: &[u8],
+            max_attempts: u8,
+        ) -> Result<Vec<u8>, Error> {
             let mut tx = vec![0u8; self.feature_len];
             tx[..5].copy_from_slice(&[REPORT_ID, HEADER, cmd, rw, len]);
             tx.get_mut(5..5 + data.len())
                 .ok_or(Error::DataTooLong)?
                 .copy_from_slice(data);
 
-            for attempt in 1..=5 {
+            let mut rx = vec![0u8; self.feature_len];
+            for attempt in 1..=max_attempts {
                 self.log(|| format!("  TX {}", hex(&tx[..tx.len().min(12)])));
                 let sent = unsafe {
                     HidD_SetFeature(self.h, tx.as_ptr() as *const c_void, tx.len() as u32)
@@ -296,13 +343,15 @@ mod hid {
                 if !sent {
                     let err = unsafe { GetLastError() };
                     self.log(|| {
-                        format!("  SetFeature failed (GetLastError={err}), try {attempt}/5")
+                        format!(
+                            "  SetFeature failed (GetLastError={err}), try {attempt}/{max_attempts}"
+                        )
                     });
                 } else {
                     // Writes may need >100ms before the ACK is ready; poll the reply instead of resending.
                     for _ in 0..5 {
                         thread::sleep(Duration::from_millis(100));
-                        let mut rx = vec![0u8; self.feature_len];
+                        rx.fill(0);
                         rx[0] = REPORT_ID;
                         let got = unsafe {
                             HidD_GetFeature(self.h, rx.as_mut_ptr() as *mut c_void, rx.len() as u32)
@@ -325,15 +374,21 @@ mod hid {
                             });
                         }
                     }
-                    self.log(|| format!("  no reply, resending ({attempt}/5)"));
+                    self.log(|| format!("  no reply, resending ({attempt}/{max_attempts})"));
                 }
-                thread::sleep(Duration::from_millis(200));
+                if attempt < max_attempts {
+                    thread::sleep(Duration::from_millis(200));
+                }
             }
             Err(Error::NoReply { cmd })
         }
 
         pub fn read(&self, cmd: u8, len: u8) -> Result<Vec<u8>, Error> {
             self.transact(cmd, READ, len, &[])
+        }
+
+        fn read_tries(&self, cmd: u8, len: u8, max_attempts: u8) -> Result<Vec<u8>, Error> {
+            self.transact_tries(cmd, READ, len, &[], max_attempts)
         }
 
         fn log(&self, f: impl FnOnce() -> String) {
@@ -343,6 +398,7 @@ mod hid {
         }
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Status {
         pub wireless: bool,
         pub gen3954: bool,
@@ -371,7 +427,7 @@ mod hid {
         let battery = battery_percent(d.read(CMD_BATTERY, 1)?[5]);
         // vcc reads this in wired mode too (a cabled mouse is charging). Like its runAPI,
         // treat an unanswered read as "not charging" instead of failing the whole status.
-        let charging = d.read(CMD_CHARGING, 1).is_ok_and(|r| r[5] != 0);
+        let charging = d.read_tries(CMD_CHARGING, 1, 2).is_ok_and(|r| r[5] != 0);
         let (standard, motion_sync) = decode_tracking(&d.read_tracking()?);
         let rate = d.read(CMD_REPORT_RATE, 1)?[5];
         Ok(Status {
@@ -517,6 +573,39 @@ pub fn rate_name(i: u8) -> &'static str {
         5 => "8000Hz",
         _ => "?",
     }
+}
+
+/// Returns false only when a Windows HID device path explicitly declares a different
+/// `vid_XXXX`. Paths matching `vid` or lacking a `vid_XXXX` tag still pass through to
+/// `HidD_GetAttributes`, so non-standard device paths can never be missed.
+pub fn path_may_be_vid(path: &[u16], vid: u16) -> bool {
+    const PREFIX: [u8; 4] = *b"vid_";
+    let mut i = 0;
+    while i + 8 <= path.len() {
+        let matches_prefix = PREFIX
+            .iter()
+            .enumerate()
+            .all(|(j, &b)| u8::try_from(path[i + j]).is_ok_and(|c| c.to_ascii_lowercase() == b));
+        if matches_prefix {
+            let mut parsed = 0u16;
+            let mut all_hex = true;
+            for k in 0..4 {
+                let Some(digit) = u8::try_from(path[i + 4 + k])
+                    .ok()
+                    .and_then(|c| (c as char).to_digit(16))
+                else {
+                    all_hex = false;
+                    break;
+                };
+                parsed = (parsed << 4) | (digit as u16);
+            }
+            if all_hex {
+                return parsed == vid;
+            }
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Reply must carry the 0xA5 protocol header and match the command we sent.
@@ -713,5 +802,34 @@ mod tests {
             &[REPORT_ID, HEADER, CMD_BATTERY],
             CMD_BATTERY
         ));
+    }
+
+    #[test]
+    fn hid_path_vid_filter() {
+        let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        assert!(path_may_be_vid(
+            &w(r"\\?\hid#vid_3057&pid_2001&mi_02#7&1234"),
+            VID
+        ));
+        assert!(path_may_be_vid(
+            &w(r"\\?\HID#VID_3057&PID_1004#7&abcd"),
+            VID
+        ));
+        assert!(!path_may_be_vid(
+            &w(r"\\?\hid#vid_046d&pid_c547&mi_01#7&1234"),
+            VID
+        ));
+        assert!(!path_may_be_vid(
+            &w(r"\\?\HID#VID_1532&PID_0084#7&1234"),
+            VID
+        ));
+        // Non-standard paths without `vid_XXXX` must never be filtered out.
+        assert!(path_may_be_vid(
+            &w(r"\\?\hid#{00001812-0000-1000-8000-00805f9b34fb}_dev_vid&023057"),
+            VID
+        ));
+        assert!(path_may_be_vid(&w(r"\\?\hid#custom_virtual_device"), VID));
+        assert!(path_may_be_vid(&w(r"\\?\hid#vid_zzzz"), VID));
+        assert!(path_may_be_vid(&w(r"vid_30"), VID));
     }
 }

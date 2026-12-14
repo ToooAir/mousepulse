@@ -151,9 +151,17 @@ fn run_action(f: impl FnOnce(&Device) -> Result<(), Error>) -> Reply {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct IconKey {
+    size: i32,
+    light_theme: bool,
+    battery: Option<(u8, bool)>,
+}
+
 struct App {
     status: Result<Status, Error>,
     icon: HICON,
+    icon_key: Option<IconKey>,
     light_theme: bool,
     low_alerted: bool,
     worker: Option<Worker>,
@@ -164,6 +172,7 @@ thread_local! {
         RefCell::new(App {
             status: Err(Error::NotFound),
             icon: ptr::null_mut(),
+            icon_key: None,
             light_theme: false,
             low_alerted: false,
             worker: None,
@@ -239,6 +248,33 @@ fn tooltip(status: &Result<Status, Error>) -> String {
     }
 }
 
+fn notify_data(hwnd: HWND) -> NOTIFYICONDATAW {
+    let mut nid: NOTIFYICONDATAW = unsafe { mem::zeroed() };
+    nid.cbSize = mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid
+}
+
+unsafe fn msgbox(hwnd: HWND, text: &str, flags: u32) {
+    MessageBoxW(hwnd, wide(text).as_ptr(), wide(APP_NAME).as_ptr(), flags);
+}
+
+/// True for `WM_SETTINGCHANGE` broadcasts that may affect taskbar theme color.
+unsafe fn is_theme_change(lp: LPARAM) -> bool {
+    if lp == 0 {
+        return true;
+    }
+    const TARGET: &[u8] = b"ImmersiveColorSet";
+    let p = lp as *const u16;
+    for (i, &b) in TARGET.iter().enumerate() {
+        if *p.add(i) != u16::from(b) {
+            return false;
+        }
+    }
+    *p.add(TARGET.len()) == 0
+}
+
 /// Taskbar theme, so the battery outline stays visible on light and dark taskbars.
 fn taskbar_is_light() -> bool {
     let mut value = 0u32;
@@ -308,32 +344,38 @@ unsafe fn notify(hwnd: HWND, action: u32) {
     let size = GetSystemMetrics(SM_CXSMICON);
     let light = taskbar_is_light();
     let outline = if light { 0x202020 } else { 0xFFFFFF };
-    let (tip, pixels) = APP.with_borrow_mut(|app| {
+    let (tip, key, pixels) = APP.with_borrow_mut(|app| {
         app.light_theme = light;
-        let pixels = if size > 0 {
-            match &app.status {
+        let battery = app.status.as_ref().ok().map(|s| (s.battery, s.charging));
+        let key = IconKey {
+            size,
+            light_theme: light,
+            battery,
+        };
+        let need_icon = action == NIM_ADD || app.icon.is_null() || app.icon_key != Some(key);
+        let pixels = if need_icon && size > 0 {
+            Some(match battery {
                 // Same thresholds/colors as vcc: <20 red, 20-49 orange, else green.
-                Ok(s) => {
-                    let fill = match s.battery {
+                Some((pct, charging)) => {
+                    let fill = match pct {
                         0..=19 => 0xFF3B30,
                         20..=49 => 0xFFA500,
                         _ => 0x09BB3B,
                     };
-                    icon::battery(size as usize, Some(s.battery), s.charging, outline, fill)
+                    icon::battery(size as usize, Some(pct), charging, outline, fill)
                 }
-                Err(_) => icon::battery(size as usize, None, false, 0x888888, 0),
-            }
+                None => icon::battery(size as usize, None, false, 0x888888, 0),
+            })
         } else {
-            Vec::new()
+            None
         };
-        (tooltip(&app.status), pixels)
+        (tooltip(&app.status), key, pixels)
     });
 
-    let icon = make_icon(size, &pixels);
-    let mut nid: NOTIFYICONDATAW = mem::zeroed();
-    nid.cbSize = mem::size_of::<NOTIFYICONDATAW>() as u32;
-    nid.hWnd = hwnd;
-    nid.uID = 1;
+    let icon = pixels
+        .as_deref()
+        .map_or(ptr::null_mut(), |p| make_icon(size, p));
+    let mut nid = notify_data(hwnd);
     nid.uFlags = NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
     if !icon.is_null() {
@@ -344,7 +386,10 @@ unsafe fn notify(hwnd: HWND, action: u32) {
     Shell_NotifyIconW(action, &nid);
 
     if !icon.is_null() {
-        let old = APP.with_borrow_mut(|app| mem::replace(&mut app.icon, icon));
+        let old = APP.with_borrow_mut(|app| {
+            app.icon_key = Some(key);
+            mem::replace(&mut app.icon, icon)
+        });
         if !old.is_null() {
             DestroyIcon(old);
         }
@@ -364,16 +409,21 @@ fn pop_reply() -> Option<Reply> {
 }
 
 unsafe fn apply_status(hwnd: HWND, status: Result<Status, Error>) {
-    let fire = APP.with_borrow_mut(|app| {
+    let (changed, fire) = APP.with_borrow_mut(|app| {
+        if app.status == status {
+            return (false, false);
+        }
         app.status = status;
         let Ok(s) = &app.status else {
-            return false; // keep the latch while disconnected
+            return (true, false); // keep the latch while disconnected
         };
         let (fire, latched) = low_battery_alert(app.low_alerted, s.battery, s.charging);
         app.low_alerted = latched;
-        fire
+        (true, fire)
     });
-    notify(hwnd, NIM_MODIFY);
+    if changed {
+        notify(hwnd, NIM_MODIFY);
+    }
     if fire {
         show_low_battery(hwnd);
     }
@@ -386,31 +436,12 @@ unsafe fn drain_worker(hwnd: HWND) {
             Reply::ActionDone { error, status } => {
                 apply_status(hwnd, status);
                 if let Some(e) = error {
-                    MessageBoxW(
-                        hwnd,
-                        wide(&t().error(&e)).as_ptr(),
-                        wide(APP_NAME).as_ptr(),
-                        MB_ICONWARNING,
-                    );
+                    msgbox(hwnd, &t().error(&e), MB_ICONWARNING);
                 }
             }
             Reply::DeviceInfo(text) => match write_clipboard(hwnd, &text) {
-                Ok(()) => {
-                    MessageBoxW(
-                        hwnd,
-                        wide(t().copy_info_done).as_ptr(),
-                        wide(APP_NAME).as_ptr(),
-                        MB_ICONINFORMATION,
-                    );
-                }
-                Err(e) => {
-                    MessageBoxW(
-                        hwnd,
-                        wide(&e).as_ptr(),
-                        wide(APP_NAME).as_ptr(),
-                        MB_ICONWARNING,
-                    );
-                }
+                Ok(()) => msgbox(hwnd, t().copy_info_done, MB_ICONINFORMATION),
+                Err(e) => msgbox(hwnd, &e, MB_ICONWARNING),
             },
         }
     }
@@ -423,10 +454,7 @@ unsafe fn show_low_battery(hwnd: HWND) {
             .as_ref()
             .map_or("VAXEE", |s| device_name(s.mouse_pid))
     });
-    let mut nid: NOTIFYICONDATAW = mem::zeroed();
-    nid.cbSize = mem::size_of::<NOTIFYICONDATAW>() as u32;
-    nid.hWnd = hwnd;
-    nid.uID = 1;
+    let mut nid = notify_data(hwnd);
     nid.uFlags = NIF_INFO;
     nid.dwInfoFlags = NIIF_WARNING;
     copy_wide(&mut nid.szInfoTitle, t().low_battery_title);
@@ -634,12 +662,7 @@ unsafe fn show_menu(hwnd: HWND) {
         ID_COPY_INFO => submit_job(Job::CopyDeviceInfo),
         ID_AUTOSTART => {
             if let Err(e) = set_autostart(!autostart_enabled()) {
-                MessageBoxW(
-                    hwnd,
-                    wide(&e).as_ptr(),
-                    wide(APP_NAME).as_ptr(),
-                    MB_ICONWARNING,
-                );
+                msgbox(hwnd, &e, MB_ICONWARNING);
             }
         }
         ID_COMPETITIVE => submit_job(Job::SwitchMode(false)),
@@ -675,7 +698,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             SetTimer(hwnd, TIMER_DEVICE, DEVICE_SETTLE_MS, None);
         }
         // Light/dark theme switch: redraw the outline color only if the theme actually changed.
-        WM_SETTINGCHANGE => {
+        WM_SETTINGCHANGE if is_theme_change(lp) => {
             let light = taskbar_is_light();
             let changed = APP.with_borrow(|app| app.light_theme != light);
             if changed {
@@ -685,15 +708,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_DESTROY => {
             let old = APP.with_borrow_mut(|app| {
                 app.worker = None;
+                app.icon_key = None;
                 mem::replace(&mut app.icon, ptr::null_mut())
             });
             if !old.is_null() {
                 DestroyIcon(old);
             }
-            let mut nid: NOTIFYICONDATAW = mem::zeroed();
-            nid.cbSize = mem::size_of::<NOTIFYICONDATAW>() as u32;
-            nid.hWnd = hwnd;
-            nid.uID = 1;
+            let nid = notify_data(hwnd);
             Shell_NotifyIconW(NIM_DELETE, &nid);
             PostQuitMessage(0);
         }
@@ -709,12 +730,7 @@ fn main() {
         // One instance per user session; the mutex lives until the process exits.
         CreateMutexW(ptr::null(), 0, wide("Local\\MousePulse").as_ptr());
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            MessageBoxW(
-                ptr::null_mut(),
-                wide(t().already_running).as_ptr(),
-                wide(APP_NAME).as_ptr(),
-                MB_ICONINFORMATION,
-            );
+            msgbox(ptr::null_mut(), t().already_running, MB_ICONINFORMATION);
             return;
         }
         SetProcessDPIAware(); // crisp icon at the real small-icon size
