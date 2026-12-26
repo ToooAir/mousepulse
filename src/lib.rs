@@ -261,6 +261,17 @@ mod hid {
         list
     }
 
+    /// Snapshot of currently attached VAXEE vendor HID collections `(pid, path)`.
+    /// Queries Windows driver metadata only and sends no USB/RF traffic to the mouse.
+    pub fn device_snapshot() -> Vec<(u16, Vec<u16>)> {
+        let mut snap: Vec<(u16, Vec<u16>)> = vendor_collections()
+            .into_iter()
+            .map(|d| (d.pid, d.path))
+            .collect();
+        snap.sort();
+        snap
+    }
+
     impl Device {
         /// Open every VAXEE vendor collection. With the charging cable plugged in, both the
         /// receiver and the cabled mouse show up, in no guaranteed order.
@@ -411,6 +422,12 @@ mod hid {
     }
 
     pub fn read_status(d: &Device) -> Result<Status, Error> {
+        read_status_cached(d, None)
+    }
+
+    /// Read full mouse status, optionally reusing a cached wireless `mouse_pid` to skip
+    /// `CMD_MOUSE_PID` during background polls.
+    pub fn read_status_cached(d: &Device, cached_mouse_pid: Option<u16>) -> Result<Status, Error> {
         let wireless = d.is_wireless();
         // Mouse PID and charging status are wireless-only commands; wired PID is the HID PID itself.
         let mouse_pid = if wireless {
@@ -419,15 +436,24 @@ mod hid {
             if d.read(CMD_WIRELESS, 1)?[5] == 0 {
                 return Err(Error::LinkDown);
             }
-            let r = d.read(CMD_MOUSE_PID, 2)?;
-            u16::from_le_bytes([r[5], r[6]])
+            match cached_mouse_pid {
+                Some(pid) => pid,
+                None => {
+                    let r = d.read(CMD_MOUSE_PID, 2)?;
+                    u16::from_le_bytes([r[5], r[6]])
+                }
+            }
         } else {
             d.pid
         };
         let battery = battery_percent(d.read(CMD_BATTERY, 1)?[5]);
         // vcc reads this in wired mode too (a cabled mouse is charging). Like its runAPI,
         // treat an unanswered read as "not charging" instead of failing the whole status.
-        let charging = d.read_tries(CMD_CHARGING, 1, 2).is_ok_and(|r| r[5] != 0);
+        // Cap wireless retries at 1 attempt to avoid a 1.2s stall if a model does not answer 0x10.
+        let charging_tries = if wireless { 1 } else { 2 };
+        let charging = d
+            .read_tries(CMD_CHARGING, 1, charging_tries)
+            .is_ok_and(|r| r[5] != 0);
         let (standard, motion_sync) = decode_tracking(&d.read_tracking()?);
         let rate = d.read(CMD_REPORT_RATE, 1)?[5];
         Ok(Status {
@@ -500,14 +526,28 @@ mod hid {
         }
     }
 
+    /// Updated mode fields returned by write helpers so callers can refresh cached
+    /// status without running a full `read_status` round-trip.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ModeUpdate {
+        pub standard: bool,
+        pub motion_sync: bool,
+        pub rate: Option<u8>,
+    }
+
     /// Set report rate index (1=500 .. 5=8000), refusing combos vcc disallows.
-    pub fn set_rate(d: &Device, rate: u8) -> Result<(), Error> {
-        let (standard, _) = decode_tracking(&d.read_tracking()?);
+    pub fn set_rate(d: &Device, rate: u8) -> Result<ModeUpdate, Error> {
+        let (standard, motion_sync) = decode_tracking(&d.read_tracking()?);
         let max = max_rate(d.is_3954(), d.is_wireless(), standard);
         if !(1..=max).contains(&rate) {
             return Err(Error::RateTooHigh { max });
         }
-        d.transact(CMD_REPORT_RATE, WRITE, 1, &[rate]).map(|_| ())
+        d.transact(CMD_REPORT_RATE, WRITE, 1, &[rate])?;
+        Ok(ModeUpdate {
+            standard,
+            motion_sync,
+            rate: Some(rate),
+        })
     }
 
     /// Switch competitive/standard and Motion Sync. When entering standard mode the report
@@ -527,7 +567,7 @@ mod hid {
     }
 
     /// Switch mode and target report rate in one sequence, keeping the current Motion Sync.
-    pub fn switch_mode(d: &Device, standard: bool, rate: u8) -> Result<(), Error> {
+    pub fn switch_mode(d: &Device, standard: bool, rate: u8) -> Result<ModeUpdate, Error> {
         let wireless = d.is_wireless();
         if standard && !wireless {
             return Err(Error::StandardNeedsReceiver);
@@ -536,24 +576,39 @@ mod hid {
         if !(1..=max).contains(&rate) {
             return Err(Error::RateTooHigh { max });
         }
-        let (_, motion_sync) = decode_tracking(&d.read_tracking()?);
+        let (cur_standard, motion_sync) = decode_tracking(&d.read_tracking()?);
         if standard {
             // Lower first: 2K/4K is out of range in standard mode on pre-3954 mice.
             d.transact(CMD_REPORT_RATE, WRITE, 1, &[rate])?;
-            write_tracking(d, true, motion_sync)
+            if !cur_standard {
+                write_tracking(d, true, motion_sync)?;
+            }
         } else {
-            write_tracking(d, false, motion_sync)?;
-            d.transact(CMD_REPORT_RATE, WRITE, 1, &[rate]).map(|_| ())
+            if cur_standard {
+                write_tracking(d, false, motion_sync)?;
+            }
+            d.transact(CMD_REPORT_RATE, WRITE, 1, &[rate])?;
         }
+        Ok(ModeUpdate {
+            standard,
+            motion_sync,
+            rate: Some(rate),
+        })
     }
 
     /// Flip Motion Sync while keeping the current mode and report rate.
-    pub fn toggle_motion_sync(d: &Device) -> Result<(), Error> {
+    pub fn toggle_motion_sync(d: &Device) -> Result<ModeUpdate, Error> {
         let (standard, motion_sync) = decode_tracking(&d.read_tracking()?);
         if standard && !d.is_wireless() {
             return Err(Error::StandardNeedsReceiver);
         }
-        write_tracking(d, standard, !motion_sync)
+        let new_ms = !motion_sync;
+        write_tracking(d, standard, new_ms)?;
+        Ok(ModeUpdate {
+            standard,
+            motion_sync: new_ms,
+            rate: None,
+        })
     }
 }
 

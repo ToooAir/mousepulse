@@ -20,14 +20,22 @@ use windows_sys::Win32::{
     System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW},
     System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
     System::Registry::*,
+    System::SystemInformation::GetTickCount,
     System::Threading::CreateMutexW,
+    UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
     UI::Shell::*,
     UI::WindowsAndMessaging::*,
 };
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_WORKER: u32 = WM_APP + 2;
-const POLL_MS: u32 = 60_000;
+/// Normal background poll interval (3 min; battery only steps in 5% increments).
+const POLL_MS: u32 = 180_000;
+/// Defer background polling while the user is actively moving the mouse or typing.
+const IDLE_MIN_MS: u32 = 3_000;
+const IDLE_RETRY_MS: u32 = 5_000;
+/// Hard cap on consecutive idle defers (60 * 5s = 5 min) so battery still updates eventually.
+const MAX_POLL_DEFERS: u32 = 60;
 const TIMER_POLL: usize = 1;
 /// One-shot refresh after USB devices settle (cable/receiver plug or system wake).
 const TIMER_DEVICE: usize = 2;
@@ -47,18 +55,30 @@ const RUN_VALUE: &str = "MousePulse";
 const APP_NAME: &str = "MousePulse";
 
 enum Job {
+    /// Full refresh (startup, manual click, system wake): clears cached mouse PID.
     Refresh,
+    /// Periodic background poll: reuses cached wireless mouse PID to save one HID read.
+    Poll,
+    /// Triggered by WM_DEVICECHANGE: skips HID I/O if VAXEE devices did not change.
+    DeviceChanged,
     SwitchMode(bool),
     ToggleMotionSync,
     SetRate(u8),
     CopyDeviceInfo,
 }
 
+enum ActionUpdate {
+    /// Write succeeded: patch cached status without re-reading battery/PID/etc.
+    Patch(ModeUpdate),
+    /// Write failed: replace status with a fresh read (or the open error).
+    Full(Result<Status, Error>),
+}
+
 enum Reply {
     Status(Result<Status, Error>),
     ActionDone {
         error: Option<Error>,
-        status: Result<Status, Error>,
+        update: ActionUpdate,
     },
     DeviceInfo(String),
 }
@@ -78,26 +98,47 @@ impl SendHwnd {
 struct Worker {
     tx: mpsc::Sender<Job>,
     rx: mpsc::Receiver<Reply>,
-    refresh_pending: Arc<AtomicBool>,
+    poll_pending: Arc<AtomicBool>,
+    device_pending: Arc<AtomicBool>,
 }
 
 impl Worker {
     fn spawn(hwnd: HWND) -> Self {
         let (job_tx, job_rx) = mpsc::channel::<Job>();
         let (reply_tx, reply_rx) = mpsc::channel::<Reply>();
-        let refresh_pending = Arc::new(AtomicBool::new(false));
-        let pending_worker = Arc::clone(&refresh_pending);
+        let poll_pending = Arc::new(AtomicBool::new(false));
+        let device_pending = Arc::new(AtomicBool::new(false));
+        let poll_worker = Arc::clone(&poll_pending);
+        let device_worker = Arc::clone(&device_pending);
         let target = SendHwnd(hwnd as isize);
 
         thread::spawn(move || {
+            let mut last_devices: Option<Vec<(u16, Vec<u16>)>> = None;
+            let mut cached_pid: Option<(u16, u16)> = None;
+
             for job in job_rx {
                 let reply = match job {
                     Job::Refresh => {
-                        // Clear before I/O so a USB event arriving mid-refresh schedules one follow-up.
-                        pending_worker.store(false, Ordering::Release);
-                        Reply::Status(Device::open().and_then(|d| read_status(&d)))
+                        last_devices = Some(device_snapshot());
+                        Reply::Status(read_with_cache(&mut cached_pid, false))
                     }
-                    Job::SwitchMode(standard) => run_action(|d| {
+                    Job::Poll => {
+                        poll_worker.store(false, Ordering::Release);
+                        if last_devices.is_none() {
+                            last_devices = Some(device_snapshot());
+                        }
+                        Reply::Status(read_with_cache(&mut cached_pid, true))
+                    }
+                    Job::DeviceChanged => {
+                        device_worker.store(false, Ordering::Release);
+                        let snap = device_snapshot();
+                        if last_devices.as_ref() == Some(&snap) {
+                            continue;
+                        }
+                        last_devices = Some(snap);
+                        Reply::Status(read_with_cache(&mut cached_pid, false))
+                    }
+                    Job::SwitchMode(standard) => run_action(&mut cached_pid, |d| {
                         let rate = if standard {
                             RATE_1000
                         } else {
@@ -105,8 +146,8 @@ impl Worker {
                         };
                         switch_mode(d, standard, rate)
                     }),
-                    Job::ToggleMotionSync => run_action(toggle_motion_sync),
-                    Job::SetRate(rate) => run_action(|d| set_rate(d, rate)),
+                    Job::ToggleMotionSync => run_action(&mut cached_pid, toggle_motion_sync),
+                    Job::SetRate(rate) => run_action(&mut cached_pid, |d| set_rate(d, rate)),
                     Job::CopyDeviceInfo => Reply::DeviceInfo(format!(
                         "MousePulse {}\n\n{}\n{}",
                         env!("CARGO_PKG_VERSION"),
@@ -124,30 +165,75 @@ impl Worker {
         Self {
             tx: job_tx,
             rx: reply_rx,
-            refresh_pending,
+            poll_pending,
+            device_pending,
         }
     }
 
     fn send(&self, job: Job) {
-        if matches!(job, Job::Refresh) && self.refresh_pending.swap(true, Ordering::AcqRel) {
-            return;
+        match job {
+            Job::Poll if self.poll_pending.swap(true, Ordering::AcqRel) => return,
+            Job::DeviceChanged if self.device_pending.swap(true, Ordering::AcqRel) => return,
+            _ => {}
         }
         let _ = self.tx.send(job);
     }
 }
 
-/// Run a write command and read back fresh status on the same HID handle when possible.
-fn run_action(f: impl FnOnce(&Device) -> Result<(), Error>) -> Reply {
-    match Device::open() {
-        Ok(d) => {
-            let error = f(&d).err();
-            let status = read_status(&d);
-            Reply::ActionDone { error, status }
+fn read_with_cache(cached_pid: &mut Option<(u16, u16)>, use_cache: bool) -> Result<Status, Error> {
+    let res = Device::open().and_then(|d| {
+        let hint = if use_cache {
+            cached_pid.and_then(|(rx, mouse)| (rx == d.pid).then_some(mouse))
+        } else {
+            None
+        };
+        let status = read_status_cached(&d, hint)?;
+        if status.wireless {
+            *cached_pid = Some((d.pid, status.mouse_pid));
+        } else {
+            *cached_pid = None;
         }
-        Err(e) => Reply::ActionDone {
-            error: Some(e.clone()),
-            status: Err(e),
+        Ok(status)
+    });
+    if res.is_err() {
+        *cached_pid = None;
+    }
+    res
+}
+
+/// Run a write command. On success, patch the cached status directly to avoid
+/// extra HID reads that can stutter wireless mouse movement; on error, read back
+/// full status to resync.
+fn run_action(
+    cached_pid: &mut Option<(u16, u16)>,
+    f: impl FnOnce(&Device) -> Result<ModeUpdate, Error>,
+) -> Reply {
+    match Device::open() {
+        Ok(d) => match f(&d) {
+            Ok(patch) => Reply::ActionDone {
+                error: None,
+                update: ActionUpdate::Patch(patch),
+            },
+            Err(e) => {
+                let status = read_status(&d);
+                *cached_pid = status
+                    .as_ref()
+                    .ok()
+                    .filter(|s| s.wireless)
+                    .map(|s| (d.pid, s.mouse_pid));
+                Reply::ActionDone {
+                    error: Some(e),
+                    update: ActionUpdate::Full(status),
+                }
+            }
         },
+        Err(e) => {
+            *cached_pid = None;
+            Reply::ActionDone {
+                error: Some(e.clone()),
+                update: ActionUpdate::Full(Err(e)),
+            }
+        }
     }
 }
 
@@ -164,6 +250,8 @@ struct App {
     icon_key: Option<IconKey>,
     light_theme: bool,
     low_alerted: bool,
+    poll_defers: u32,
+    force_device_refresh: bool,
     worker: Option<Worker>,
 }
 
@@ -175,6 +263,8 @@ thread_local! {
             icon_key: None,
             light_theme: false,
             low_alerted: false,
+            poll_defers: 0,
+            force_device_refresh: false,
             worker: None,
         })
     };
@@ -429,12 +519,35 @@ unsafe fn apply_status(hwnd: HWND, status: Result<Status, Error>) {
     }
 }
 
+unsafe fn apply_patch(hwnd: HWND, patch: ModeUpdate) {
+    let (changed, needs_refresh) = APP.with_borrow_mut(|app| match &mut app.status {
+        Ok(s) => {
+            let prev = s.clone();
+            s.standard = patch.standard;
+            s.motion_sync = patch.motion_sync;
+            if let Some(rate) = patch.rate {
+                s.rate = rate;
+            }
+            (*s != prev, false)
+        }
+        Err(_) => (false, true),
+    });
+    if changed {
+        notify(hwnd, NIM_MODIFY);
+    } else if needs_refresh {
+        submit_job(Job::Refresh);
+    }
+}
+
 unsafe fn drain_worker(hwnd: HWND) {
     while let Some(reply) = pop_reply() {
         match reply {
             Reply::Status(status) => apply_status(hwnd, status),
-            Reply::ActionDone { error, status } => {
-                apply_status(hwnd, status);
+            Reply::ActionDone { error, update } => {
+                match update {
+                    ActionUpdate::Patch(patch) => apply_patch(hwnd, patch),
+                    ActionUpdate::Full(status) => apply_status(hwnd, status),
+                }
                 if let Some(e) = error {
                     msgbox(hwnd, &t().error(&e), MB_ICONWARNING);
                 }
@@ -658,7 +771,10 @@ unsafe fn show_menu(hwnd: HWND) {
         ID_EXIT => {
             DestroyWindow(hwnd);
         }
-        ID_REFRESH => submit_job(Job::Refresh),
+        ID_REFRESH => {
+            reset_poll_timer(hwnd);
+            submit_job(Job::Refresh);
+        }
         ID_COPY_INFO => submit_job(Job::CopyDeviceInfo),
         ID_AUTOSTART => {
             if let Err(e) = set_autostart(!autostart_enabled()) {
@@ -675,26 +791,72 @@ unsafe fn show_menu(hwnd: HWND) {
     }
 }
 
+/// Milliseconds since the last keyboard or mouse input (includes raw input in FPS games).
+unsafe fn idle_ms() -> u32 {
+    let mut lii = LASTINPUTINFO {
+        cbSize: mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    if GetLastInputInfo(&mut lii) == 0 {
+        return IDLE_MIN_MS;
+    }
+    GetTickCount().wrapping_sub(lii.dwTime)
+}
+
+unsafe fn reset_poll_timer(hwnd: HWND) {
+    APP.with_borrow_mut(|app| app.poll_defers = 0);
+    SetTimer(hwnd, TIMER_POLL, POLL_MS, None);
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_TRAY => match lp as u32 {
             WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(hwnd),
-            WM_LBUTTONUP => submit_job(Job::Refresh),
+            WM_LBUTTONUP => {
+                reset_poll_timer(hwnd);
+                submit_job(Job::Refresh);
+            }
             _ => {}
         },
         WM_WORKER => drain_worker(hwnd),
-        WM_TIMER => {
-            if wp == TIMER_DEVICE {
-                KillTimer(hwnd, TIMER_DEVICE);
+        WM_TIMER => match wp {
+            TIMER_POLL => {
+                let should_poll = APP.with_borrow_mut(|app| {
+                    if idle_ms() >= IDLE_MIN_MS || app.poll_defers >= MAX_POLL_DEFERS {
+                        app.poll_defers = 0;
+                        true
+                    } else {
+                        app.poll_defers += 1;
+                        false
+                    }
+                });
+                if should_poll {
+                    SetTimer(hwnd, TIMER_POLL, POLL_MS, None);
+                    submit_job(Job::Poll);
+                } else {
+                    SetTimer(hwnd, TIMER_POLL, IDLE_RETRY_MS, None);
+                }
             }
-            submit_job(Job::Refresh);
-        }
+            TIMER_DEVICE => {
+                KillTimer(hwnd, TIMER_DEVICE);
+                let forced =
+                    APP.with_borrow_mut(|app| mem::replace(&mut app.force_device_refresh, false));
+                if forced {
+                    reset_poll_timer(hwnd);
+                    submit_job(Job::Refresh);
+                } else {
+                    submit_job(Job::DeviceChanged);
+                }
+            }
+            _ => {}
+        },
         // Broadcast to top-level windows on any device change or system resume. Re-arming
         // the timer debounces the burst of events a single plug or wake produces.
         WM_DEVICECHANGE if wp == DBT_DEVNODES_CHANGED => {
             SetTimer(hwnd, TIMER_DEVICE, DEVICE_SETTLE_MS, None);
         }
         WM_POWERBROADCAST if wp == PBT_APMRESUMEAUTOMATIC => {
+            APP.with_borrow_mut(|app| app.force_device_refresh = true);
             SetTimer(hwnd, TIMER_DEVICE, DEVICE_SETTLE_MS, None);
         }
         // Light/dark theme switch: redraw the outline color only if the theme actually changed.

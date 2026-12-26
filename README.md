@@ -86,8 +86,8 @@ If you'd rather not run an unsigned binary, [build it yourself](#building).
 2. Run it. The battery icon appears in the notification area; if you can't see it,
    look under the `^` overflow.
 3. Hover for details, right-click for the menu, left-click to refresh now.
-   Otherwise the tool refreshes every 60 seconds, and about a second after a
-   USB device (cable or receiver) is plugged in or removed.
+   Otherwise the tool refreshes every 3 minutes when idle, and about a second
+   after a VAXEE USB device (cable or receiver) is plugged in or removed.
 
 Close VAXEE Control Center while the tray app is running, because commands sent
 from both at the same time can interfere with each other.
