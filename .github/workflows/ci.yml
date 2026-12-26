@@ -10,6 +10,9 @@ on:
 
 env:
   TARGET: x86_64-pc-windows-gnu
+  # Pin Rust 1.99.0: newer stable enabled native .tls on x86_64-pc-windows-gnu,
+  # which crashes on startup (0xc0000005) when cross-compiled with Ubuntu's mingw-w64.
+  RUST_TOOLCHAIN: 1.99.0
 
 jobs:
   build:
@@ -19,7 +22,8 @@ jobs:
 
       - name: Install toolchain
         run: |
-          rustup toolchain install stable --profile minimal -c rustfmt -c clippy
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal -c rustfmt -c clippy
+          rustup default "$RUST_TOOLCHAIN"
           rustup target add "$TARGET"
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
